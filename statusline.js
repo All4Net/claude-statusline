@@ -59,6 +59,45 @@ function compareSemver(a, b) {
   return 0;
 }
 
+// ====== Workspace / repo discovery ======
+
+function resolveWorkspaceName(cwd) {
+  const env = process.env.CODER_WORKSPACE_NAME || process.env.WORKSPACE_NAME;
+  if (env) return env;
+  if (!cwd) return "";
+  const parts = cwd.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || "";
+}
+
+function isGitRepo(dir) {
+  try {
+    return fs.existsSync(path.join(dir, ".git"));
+  } catch {
+    return false;
+  }
+}
+
+function discoverRepos(cwd) {
+  if (!cwd) return [];
+  if (isGitRepo(cwd)) {
+    return [{ name: path.basename(cwd), path: cwd, isCwd: true }];
+  }
+  try {
+    const entries = fs.readdirSync(cwd, { withFileTypes: true });
+    const repos = [];
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith(".")) continue;
+      const p = path.join(cwd, e.name);
+      if (isGitRepo(p)) repos.push({ name: e.name, path: p, isCwd: false });
+      if (repos.length >= 5) break;
+    }
+    repos.sort((a, b) => a.name.localeCompare(b.name));
+    return repos;
+  } catch {
+    return [];
+  }
+}
+
 // ====== Git functions ======
 
 function getGitBranch(cwd) {
@@ -369,21 +408,27 @@ function main() {
       const color = getContextColor(pct);
       const cost = data.cost && data.cost.total_cost_usd != null ? data.cost.total_cost_usd : 0;
       const cwd = (data.workspace && data.workspace.current_dir) || data.cwd || "";
-      const branch = getGitBranch(cwd);
+      const repos = discoverRepos(cwd);
 
       // ====== LINE 1: Main info ======
       const parts = [];
-      if (cwd) {
-        const cwdParts = cwd.replace(/\\/g, "/").split("/");
-        const shortCwd = cwdParts[cwdParts.length - 1] || cwdParts[cwdParts.length - 2] || "";
-        if (shortCwd) parts.push(`${c.bold}${c.white}${shortCwd}${c.reset}`);
-      }
+      const wsName = resolveWorkspaceName(cwd);
+      if (wsName) parts.push(`${c.bold}${c.white}${wsName}${c.reset}`);
       parts.push(`${c.bold}${c.cyan}${model}${c.reset}`);
       parts.push(
         `${c.dim}Ctx:${c.reset} ${color}${pct}% ${makeBar(pct, 8)}${c.reset} ${c.dim}${formatTokens(totalTokens)}/${formatTokens(maxTokens)}${c.reset}`
       );
       parts.push(`${c.dim}${c.reset}${c.white}${cost.toFixed(4)}${c.reset}`);
-      if (branch) parts.push(`${c.magenta}${branch}${c.reset}`);
+      if (repos.length === 1 && repos[0].isCwd) {
+        const br = getGitBranch(repos[0].path);
+        if (br) parts.push(`${c.magenta}${br}${c.reset}`);
+      } else if (repos.length >= 1) {
+        const segs = repos.map((r) => {
+          const br = getGitBranch(r.path);
+          return br ? `${c.dim}${r.name}:${c.reset}${c.magenta}${br}${c.reset}` : "";
+        }).filter(Boolean);
+        if (segs.length) parts.push(segs.join(" "));
+      }
       const line1 = parts.join(` ${c.gray}|${c.reset} `);
 
       // ====== LINE 2: Date + Session ======
@@ -444,9 +489,8 @@ function main() {
       }
 
       // ====== LINE 4: Git status ======
-      let line4;
-      const gs = getGitStatus(cwd);
-      if (gs) {
+      function formatStatus(gs) {
+        if (!gs) return null;
         const sp = [];
         if (gs.staged > 0) sp.push(`${c.green}+${gs.staged}${c.reset}`);
         if (gs.modified > 0) sp.push(`${c.yellow}!${gs.modified}${c.reset}`);
@@ -455,18 +499,24 @@ function main() {
         if (gs.untracked > 0) sp.push(`${c.gray}?${gs.untracked}${c.reset}`);
         if (gs.conflicted > 0) sp.push(`${c.red}=${gs.conflicted}${c.reset}`);
         if (gs.stashed > 0) sp.push(`${c.magenta}${gs.stashed}${c.reset}`);
-        if (gs.ahead > 0 && gs.behind > 0) {
-          sp.push(`${c.cyan}<>${gs.ahead}/${gs.behind}${c.reset}`);
-        } else if (gs.ahead > 0) {
-          sp.push(`${c.cyan}>${gs.ahead}${c.reset}`);
-        } else if (gs.behind > 0) {
-          sp.push(`${c.cyan}<${gs.behind}${c.reset}`);
-        }
-        line4 = sp.length > 0
-          ? `${c.dim}Git:${c.reset} ${sp.join(" ")}`
-          : `${c.dim}Git:${c.reset} ${c.green}\u2713 clean${c.reset}`;
-      } else {
+        if (gs.ahead > 0 && gs.behind > 0) sp.push(`${c.cyan}<>${gs.ahead}/${gs.behind}${c.reset}`);
+        else if (gs.ahead > 0) sp.push(`${c.cyan}>${gs.ahead}${c.reset}`);
+        else if (gs.behind > 0) sp.push(`${c.cyan}<${gs.behind}${c.reset}`);
+        return sp.length > 0 ? sp.join(" ") : `${c.green}\u2713 clean${c.reset}`;
+      }
+
+      let line4;
+      if (repos.length === 0) {
         line4 = `${c.dim}Git:${c.reset} ${c.gray}not a repo${c.reset}`;
+      } else if (repos.length === 1 && repos[0].isCwd) {
+        const f = formatStatus(getGitStatus(repos[0].path));
+        line4 = `${c.dim}Git:${c.reset} ${f || `${c.gray}not a repo${c.reset}`}`;
+      } else {
+        const segs = repos.map((r) => {
+          const f = formatStatus(getGitStatus(r.path));
+          return f ? `${c.bold}${r.name}:${c.reset} ${f}` : null;
+        }).filter(Boolean);
+        line4 = `${c.dim}Git:${c.reset} ${segs.join(` ${c.gray}|${c.reset} `)}`;
       }
 
       // ====== LINE 5: Update check ======
